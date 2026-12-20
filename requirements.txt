@@ -1,0 +1,5 @@
+torch
+gymnasium[box2d]
+matplotlib
+moviepy
+huggingface_hub
