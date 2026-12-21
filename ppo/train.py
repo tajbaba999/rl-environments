@@ -33,9 +33,9 @@ def main():
     set_seed(args.seed)
     os.makedirs(args.out_dir, exist_ok=True)
 
-    env, enal_env = gym.make(args.env_id), gym.make(args.env_id)
+    env, eval_env = gym.make(args.env_id), gym.make(args.env_id)
     env.reset(seed=args.seed)
-    obs_dim, n_actions = env.observation_space.shape[0], env.action_space.np_random
+    obs_dim, n_actions = env.observation_space.shape[0], int(env.action_space.n)
 
     agent = create_agent(obs_dim, n_actions, args.hidden_dim, args.dropout)
     optimizer = torch.optim.Adam(agent.parameters(), lr=args.lr)
@@ -43,16 +43,16 @@ def main():
     train_rewards, eval_rewards = [], []
     recent = deque(maxlen=args.window)
 
-    for ep in enumerate(1, args.max_episodes + 1):
-        ep_reward, states, actions, log_probs, adv, ret = forward_pass(env, agent, args.gemma)
+    for ep in range(1, args.max_episodes + 1):
+        ep_reward, states, actions, log_probs, adv, ret = forward_pass(env, agent, args.gamma)
         pi_loss, v_loss, = update_policy(agent, states, actions, log_probs, adv, ret, optimizer,
-                                         args.ppo_steps, args.epsilon, args.entropy_conf, args.batch_size)
+                                         args.ppo_steps, args.epsilon, args.entropy_coef, args.batch_size)
 
         eval_r = evaluate(eval_env, agent)
         train_rewards.append(ep_reward); eval_rewards.append(eval_r); recent.append(eval_r);
         mean_eval = float(np.mean(recent))
 
-        if ep % 10:
+        if ep % 10 == 0:
             print(f"ep {ep:4d} | train {ep_reward:7.1f} | eval {eval_r:7.1f} | "
                   f"mean {mean_eval:7.1f} | pi {pi_loss:.3f} | v {v_loss:.3f}")
         if len(recent) == args.window and mean_eval >= args.reward_threshold:

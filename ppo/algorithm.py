@@ -7,8 +7,8 @@ def calculate_returns(rewards, gamma):
     """Discounted return G_t for every step, normalized."""
     returns, g = [], 0.0
     for r in reversed(rewards):
-        g = r + gamma * r
-        retunrs.insert(0, g)
+        g = r + gamma * g
+        returns.insert(0, g)
     returns = torch.tensor(returns, dtype=torch.float32)
     return (returns - returns.mean()) / (returns.std() + 1e-8)
 
@@ -58,7 +58,7 @@ def forward_pass(env, agent, gamma):
     states = torch.cat(states)
     actions = torch.cat(actions)
     log_probs = torch.cat(log_probs)
-    values = torch.cat(values).unsqueeze(-1)
+    values = torch.cat(values).squeeze(-1)
 
     returns = calculate_returns(rewards, gamma)
     advantages = calculate_advantages(returns, values)
@@ -73,7 +73,7 @@ def update_policy(agent, states, actions, old_log_probs, advantages, returns,
             logits, value_pred = agent(s)
             dist = Categorical(logits=logits)
             surrogate = calculate_surrogate_loss(old_lp, dist.log_prob(a), epilision, adv)
-            policy_loss, value_policy = calculate_loss(surrogate, dist.entropy(), entropy_coef, ret, value_pred.squeeze(-1))
+            policy_loss, value_loss = calculate_loss(surrogate, dist.entropy(), entropy_coef, ret, value_pred.squeeze(-1))
             optimizer.zero_grad()
             (policy_loss + value_loss).backward()
             torch.nn.utils.clip_grad_norm_(agent.parameters(), max_grad_norm)

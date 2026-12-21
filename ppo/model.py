@@ -4,8 +4,8 @@ class BackBoneNetwork(nn.Module):
     def __init__(self, in_features, hidden_dim, out_features, dropout=0.0):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(in_features, hidden_dim), nn.ReLU,  nn.Dropout(dropout),
-            nn.Linear(hidden_dim, hidden_dim), nn.ReLU,  nn.Dropout(dropout),
+            nn.Linear(in_features, hidden_dim), nn.ReLU(),  nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),  nn.Dropout(dropout),
             nn.Linear(hidden_dim, out_features)
         )
 
