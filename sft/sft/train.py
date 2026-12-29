@@ -1,4 +1,4 @@
-"""Supervised fine-tuning of Qwen with LoRA on UltraFeedback conversations."""
+"""Fine-tune Qwen on UltraFeedback answers using LoRA or full-model updates."""
 
 import argparse
 import json
@@ -6,102 +6,94 @@ import math
 from pathlib import Path
 
 import torch
-from peft import LoraConfig, TaskType, get_peft_model
-from torch.utils.data import DataLoader
-from transformers import DataCollatorForSeq2Seq, set_seed
+from transformers import set_seed
 
 if __package__:
-    from .dataset import DATASET_NAME, load_sft_dataset, prepare_dataset
-    from .model import DEFAULT_OUTPUT, MODEL_NAME, get_device, load_model
+    from .dataset import DATASET_NAME, DEFAULT_LENGTH, make_loader, supervised_batches
+    from .model import DEFAULT_OUTPUT, MODEL_NAME, add_lora, get_device, load_tokenizer, load_weights
 else:
-    # Direct execution from an editor puts this directory on sys.path.
-    from dataset import DATASET_NAME, load_sft_dataset, prepare_dataset
-    from model import DEFAULT_OUTPUT, MODEL_NAME, get_device, load_model
+    from dataset import DATASET_NAME, DEFAULT_LENGTH, make_loader, supervised_batches
+    from model import DEFAULT_OUTPUT, MODEL_NAME, add_lora, get_device, load_tokenizer, load_weights
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-name", default=MODEL_NAME)
-    parser.add_argument("--num-samples", type=int, default=1000, help="Rows before length filtering")
-    parser.add_argument("--max-length", type=int, default=256)
+    parser.add_argument("--num-samples", "--samples", type=int, default=1000,
+                        help="Conversations to sample before filtering by length")
+    parser.add_argument("--max-length", type=int, default=DEFAULT_LENGTH)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--grad-accum", type=int, default=8)
     parser.add_argument("--epochs", type=int, default=1)
-    parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument("--lr", type=float, help="Defaults to 2e-4 for LoRA or 2e-5 for full training")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--output-dir", default=str(DEFAULT_OUTPUT))
-    args = parser.parse_args()
+    parser.add_argument("--full-finetune", action="store_true", help="Update all model parameters")
+    parser.add_argument("--output-dir", "--out-dir", type=Path)
+    args = parser.parse_args(argv)
+    if args.output_dir is None:
+        args.output_dir = DEFAULT_OUTPUT.with_name("qwen-sft") if args.full_finetune else DEFAULT_OUTPUT
+    if args.lr is None:
+        args.lr = 2e-5 if args.full_finetune else 2e-4
     if min(args.num_samples, args.max_length, args.batch_size, args.grad_accum, args.epochs) < 1:
-        parser.error("Sample count, length, batch size, accumulation and epochs must be positive")
+        parser.error("Training counts and maximum length must be positive")
     if not math.isfinite(args.lr) or args.lr <= 0:
-        parser.error("Learning rate must be positive")
+        parser.error("Learning rate must be finite and positive")
     return args
 
 
 def train_epoch(model, loader, optimizer, device, grad_accum):
-    if not len(loader):
-        raise ValueError("No training batches")
+    """Average gradients by answer token count, including the final partial group."""
     model.train()
+    trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer.zero_grad(set_to_none=True)
     total_loss = 0.0
     total_tokens = pending_tokens = 0
 
-    for step, batch in enumerate(loader, start=1):
-        # Causal LM loss averages over the unmasked, shifted target tokens.
-        count = int((batch["labels"][:, 1:] != -100).sum())
-        if not count:
-            raise ValueError(f"No supervised tokens at batch {step}")
-        batch = {key: value.to(device) for key, value in batch.items()}
+    for step, (batch, count) in enumerate(supervised_batches(loader, device), 1):
         loss = model(**batch, use_cache=False).loss
         if not torch.isfinite(loss):
             raise FloatingPointError(f"Non-finite loss at batch {step}")
         (loss * count).backward()
+        pending_tokens += count
         total_loss += loss.item() * count
         total_tokens += count
-        pending_tokens += count
 
-        if step % grad_accum == 0 or step == len(loader):
-            # Normalize by actual answer tokens, including a partial last group.
-            for param in model.parameters():
-                if param.grad is not None:
-                    param.grad.div_(pending_tokens)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-            optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
-            pending_tokens = 0
-            print(f"Batch {step}/{len(loader)} | mean loss {total_loss / total_tokens:.4f}")
+        if step % grad_accum and step != len(loader):
+            continue
+        for param in trainable:
+            if param.grad is not None:
+                param.grad.div_(pending_tokens)
+        torch.nn.utils.clip_grad_norm_(trainable, 1.0, error_if_nonfinite=True)
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        pending_tokens = 0
+        print(f"Batch {step}/{len(loader)} | mean loss {total_loss / total_tokens:.4f}")
 
+    if not total_tokens:
+        raise ValueError("No supervised tokens in training set")
     return total_loss / total_tokens
 
 
 def main():
     args = parse_args()
+    output = args.output_dir
+    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+        raise SystemExit(f"{output} is not empty. Choose a new --output-dir to preserve existing files.")
     set_seed(args.seed)
     device = get_device()
-    print(f"Training on {device}")
-    model, tokenizer = load_model(args.model_name)
-    raw = load_sft_dataset(num_samples=args.num_samples, seed=args.seed)
-    dataset = prepare_dataset(raw, tokenizer, args.max_length)
-    print(f"Keeping {len(dataset)} of {len(raw)} conversations")
-    if not len(dataset):
-        raise ValueError("No examples fit. Increase --max-length or --num-samples.")
-
-    loader = DataLoader(
-        dataset,
-        batch_size=args.batch_size,
-        shuffle=True,
-        collate_fn=DataCollatorForSeq2Seq(tokenizer, label_pad_token_id=-100),
-    )
-    config = LoraConfig(
-        task_type=TaskType.CAUSAL_LM,
-        r=8,
-        lora_alpha=16,
-        target_modules=["q_proj", "v_proj"],
-    )
-    model = get_peft_model(model, config).to(device)
-    model.print_trainable_parameters()
+    print(f"Training {args.model_name} on {device}")
+    tokenizer = load_tokenizer(args.model_name)
+    loader = make_loader(tokenizer, "train_sft", args.num_samples, args.max_length,
+                         args.batch_size, args.seed)
+    model = load_weights(args.model_name, tokenizer)
+    if args.full_finetune:
+        model.float()
+    else:
+        model = add_lora(model)
+        model.print_trainable_parameters()
+    model.to(device)
     optimizer = torch.optim.AdamW(
-        (param for param in model.parameters() if param.requires_grad), lr=args.lr
+        (p for p in model.parameters() if p.requires_grad), lr=args.lr, foreach=False
     )
 
     losses = []
@@ -109,17 +101,21 @@ def main():
         print(f"Epoch {epoch + 1}/{args.epochs}")
         losses.append(train_epoch(model, loader, optimizer, device, args.grad_accum))
 
-    output = Path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(output)
+    if args.full_finetune:
+        model.save_pretrained(output)
+    else:
+        # Training never adds vocabulary entries. Only the adapters changed.
+        model.save_pretrained(output, save_embedding_layers=False)
     tokenizer.save_pretrained(output)
     summary = vars(args) | {
+        "output_dir": str(output),
         "dataset": DATASET_NAME,
-        "examples_kept": len(dataset),
+        "examples_kept": len(loader.dataset),
         "epoch_losses": losses,
     }
-    (output / "training_summary.json").write_text(json.dumps(summary, indent=2))
-    print(f"Saved LoRA adapter and tokenizer to {output}")
+    (output / "training_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(f"Saved checkpoint to {output}")
 
 
 if __name__ == "__main__":
