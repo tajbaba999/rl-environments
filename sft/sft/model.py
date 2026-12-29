@@ -8,7 +8,7 @@ MODEL_NAME = "Qwen/Qwen2.5-0.5B-Instruct"
 
 def load_model(model_name=MODEL_NAME):
     tokenizer = AutoTokenizer.from_pretrained(model_name)
-    tokenizer.paddeding_side = "right"
+    tokenizer.padding_side = "right"
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     model = AutoModelForCausalLM.from_pretrained(model_name)
