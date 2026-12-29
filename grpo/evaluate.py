@@ -29,7 +29,7 @@ def main():
         scores = [evaluate(env, agent, seed=i) for i in range(args.episodes)]
     mean, std = float(np.mean(scores)), float(np.std(scores))
     print(f"mean_reward = {mean:.2f} +/- {std:.2f}")
-    results = {"mean_reward": mean, "std_reward": std}
+    results = {"mean_reward": mean, "std_reward": std, "episodes": args.episodes}
     (folder / "results.json").write_text(json.dumps(results, indent=2))
 
     if args.video:
