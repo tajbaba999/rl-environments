@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -11,11 +12,11 @@ from transformers import DataCollatorForSeq2Seq, set_seed
 
 if __package__:
     from .dataset import DATASET_NAME, load_sft_dataset, prepare_dataset
-    from .model import MODEL_NAME, load_model
+    from .model import DEFAULT_OUTPUT, MODEL_NAME, get_device, load_model
 else:
     # Direct execution from an editor puts this directory on sys.path.
     from dataset import DATASET_NAME, load_sft_dataset, prepare_dataset
-    from model import MODEL_NAME, load_model
+    from model import DEFAULT_OUTPUT, MODEL_NAME, get_device, load_model
 
 
 def parse_args():
@@ -28,24 +29,18 @@ def parse_args():
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--output-dir", default="checkpoints/qwen-sft-lora")
+    parser.add_argument("--output-dir", default=str(DEFAULT_OUTPUT))
     args = parser.parse_args()
     if min(args.num_samples, args.max_length, args.batch_size, args.grad_accum, args.epochs) < 1:
         parser.error("Sample count, length, batch size, accumulation and epochs must be positive")
-    if args.lr <= 0:
+    if not math.isfinite(args.lr) or args.lr <= 0:
         parser.error("Learning rate must be positive")
     return args
 
 
-def get_device():
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
-
-
 def train_epoch(model, loader, optimizer, device, grad_accum):
+    if not len(loader):
+        raise ValueError("No training batches")
     model.train()
     optimizer.zero_grad(set_to_none=True)
     total_loss = 0.0
@@ -54,6 +49,8 @@ def train_epoch(model, loader, optimizer, device, grad_accum):
     for step, batch in enumerate(loader, start=1):
         # Causal LM loss averages over the unmasked, shifted target tokens.
         count = int((batch["labels"][:, 1:] != -100).sum())
+        if not count:
+            raise ValueError(f"No supervised tokens at batch {step}")
         batch = {key: value.to(device) for key, value in batch.items()}
         loss = model(**batch, use_cache=False).loss
         if not torch.isfinite(loss):

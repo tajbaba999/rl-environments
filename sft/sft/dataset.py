@@ -4,6 +4,8 @@ DATASET_NAME = "HuggingFaceH4/ultrafeedback_binarized"
 
 
 def load_sft_dataset(split="train_sft", num_samples=1000, seed=42):
+    if num_samples < 1:
+        raise ValueError("num_samples must be positive")
     dataset = load_dataset(DATASET_NAME, split=split)
     dataset = dataset.shuffle(seed=seed)
     return dataset.select(range(min(num_samples, len(dataset))))
@@ -39,7 +41,7 @@ def prepare_dataset(dataset, tokenizer, max_length=1024):
     )
     return dataset.filter(
         lambda example: len(example["input_ids"]) <= max_length
-        and any(token != -100 for token in example["labels"])
+        and any(token != -100 for token in example["labels"][1:])
     )
 
 
